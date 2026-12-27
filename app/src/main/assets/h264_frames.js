@@ -7,6 +7,7 @@ const NAL_TYPE_KEY_SLICE = 5;
 const NAL_TYPE_SPS = 7;
 const PROFILES_WITH_CHROMA_INFO = [100, 110, 122, 244];
 const MAX_HELD_FRAMES = 12;
+const RTP_TICKS_PER_SECOND = 90000;           // for all video
 
 /**
  * @typedef {object} FrameInfo
@@ -198,5 +199,35 @@ class FrameOrderer {
   postInOrder(frame) {
     this.lastFrame = frame;
     this.post(frame);
+  }
+}
+
+/**
+ * Measures how many frames a second Luna's server makes, by the times it puts on
+ * them. When they arrive doesn't matter, nor does what gets lost on the way.
+ */
+class SentRateMeter {
+  constructor() {
+    /** @type {number | undefined} */
+    this.lastTimestamp = undefined;
+    this.frameCount = 0;
+    this.tickCount = 0;
+  }
+
+  /** @param {EncodedFrame} frame  in order */
+  add({timestamp, isKeyFrame}) {
+    // Frames may be missing before a key frame.
+    if (timestamp !== undefined && this.lastTimestamp !== undefined && !isKeyFrame) {
+      this.tickCount += (timestamp - this.lastTimestamp) >>> 0;   // starts again at 2^32
+      this.frameCount++;
+    }
+    this.lastTimestamp = timestamp;
+  }
+
+  /** The rate since the last call, or null if it can't be told. */
+  takeFps() {
+    const fps = this.tickCount ? this.frameCount * RTP_TICKS_PER_SECOND / this.tickCount : null;
+    this.frameCount = this.tickCount = 0;
+    return fps;
   }
 }

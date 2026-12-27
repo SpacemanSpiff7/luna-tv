@@ -1,5 +1,6 @@
 package com.lunatv.app;
 
+import android.app.Activity;
 import android.graphics.Color;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
@@ -12,7 +13,6 @@ import android.os.Process;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.Choreographer;
-import android.view.Display;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -74,6 +74,7 @@ class NativeVideo {
             new HandlerThread("NativeVideo", Process.THREAD_PRIORITY_URGENT_DISPLAY);
     private final Handler decoderHandler;
     private final StreamPriorities streamPriorities = new StreamPriorities();
+    private final ScreenModes screenModes;
 
     private WebMessagePortCompat pagePort;
     private Surface surface;
@@ -83,6 +84,7 @@ class NativeVideo {
     private final ArrayDeque<Integer> freeInputBuffers = new ArrayDeque<>();
     private final ArrayDeque<Integer> decodedFrames = new ArrayDeque<>();
     private Choreographer choreographer;
+    private int streamFrameRate = 60;
     private int restartCount;
     // When the oldest frame came in that nothing has come out for yet, or 0.
     private long waitingSince;
@@ -99,12 +101,13 @@ class NativeVideo {
     private int videoWidth;
     private int videoHeight;
 
-    NativeVideo(FrameLayout root, WebView webView) {
+    NativeVideo(Activity activity, FrameLayout root, WebView webView) {
         this.root = root;
         this.webView = webView;
         decoderThread.start();
         decoderHandler = new Handler(decoderThread.getLooper());
-        surfaceView = new SurfaceView(root.getContext());
+        screenModes = new ScreenModes(activity, this::updateScreenTiming, decoderHandler);
+        surfaceView = new SurfaceView(activity);
         surfaceView.setVisibility(View.GONE);
         surfaceView.setFocusable(false);
         surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
@@ -177,11 +180,17 @@ class NativeVideo {
         }
         WebViewCompat.addWebMessageListener(webView, BRIDGE, Collections.singleton("*"),
                 (view, message, origin, isMainFrame, reply) -> {
-                    WebMessagePortCompat[] ports = message.getPorts();
                     String host = origin.getHost();
-                    if (!isMainFrame || host == null || !LUNA_HOST.matcher(host).matches()
-                            || ports == null || ports.length != 1) return;
-                    decoderHandler.post(() -> listenToPage(ports[0]));
+                    if (!isMainFrame || host == null
+                            || !LUNA_HOST.matcher(host).matches()) return;
+                    WebMessagePortCompat[] ports = message.getPorts();
+                    String text = message.getData();
+                    if (ports != null && ports.length == 1) {
+                        decoderHandler.post(() -> listenToPage(ports[0]));
+                    } else if (text != null && text.matches("frameRate:(30|50|60)")) {
+                        int frameRate = Integer.parseInt(text.substring("frameRate:".length()));
+                        decoderHandler.post(() -> streamFrameRate = frameRate);
+                    }
                 });
         isBridgeOffered = true;
     }
@@ -192,6 +201,7 @@ class NativeVideo {
     }
 
     void destroy() {
+        screenModes.destroy();
         runAndWait(() -> {
             isRequested = false;
             surface = null;                       // so that nothing opens it again
@@ -237,6 +247,17 @@ class NativeVideo {
                 });
     }
 
+    /** Whether the screen can show each frame of such a stream equally long. */
+    boolean canScreenMatch(int framesPerSecond) {
+        return screenModes.canMatch(framesPerSecond);
+    }
+
+    private void updateScreenTiming() {
+        float refreshRate = screenModes.getRefreshRate();
+        refreshNanos = Math.round(1e9 / refreshRate);
+        framePacer.setRates(streamFrameRate, refreshRate);
+    }
+
     private void sendToPage(String type) {
         sendToPage(new JSONObject(Collections.singletonMap("type", type)));
     }
@@ -255,7 +276,9 @@ class NativeVideo {
         isRequested = true;
         restartCount = 0;
         streamPriorities.start();
+        int frameRate = streamFrameRate;
         root.post(() -> {
+            screenModes.match(frameRate);
             webView.setBackgroundColor(Color.TRANSPARENT);
             surfaceView.setVisibility(View.VISIBLE);
         });
@@ -269,6 +292,7 @@ class NativeVideo {
         streamPriorities.stop();
         closeCodec();
         root.post(() -> {
+            screenModes.restore();
             surfaceView.setVisibility(View.GONE);
             webView.setBackgroundColor(Color.BLACK);
         });
@@ -285,7 +309,7 @@ class NativeVideo {
         choreographer = Choreographer.getInstance();
         try {
             MediaFormat format = MediaFormat.createVideoFormat(MIME, 1920, 1080);
-            format.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, streamFrameRate);
             format.setInteger(MediaFormat.KEY_PRIORITY, 0); // realtime
             format.setInteger(MediaFormat.KEY_OPERATING_RATE, 120);
             format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024);
@@ -300,8 +324,7 @@ class NativeVideo {
             codec.start();
             framePacer.reset();
             waitingSince = 0;
-            Display display = root.getDisplay();
-            refreshNanos = Math.round(1e9 / (display != null ? display.getRefreshRate() : 60));
+            updateScreenTiming();
             choreographer.postFrameCallback(onRefresh);
             codecOpenedAt = SystemClock.elapsedRealtime();
             decoderStats.reset(codecOpenedAt);
@@ -409,7 +432,7 @@ class NativeVideo {
                 for (int i = 0; i < skipCount; i++) {
                     codec.releaseOutputBuffer(decodedFrames.remove(), false);
                 }
-                if (decodedFrames.isEmpty()) return;
+                if (!framePacer.isFrameDue(decodedFrames.size())) return;
                 // Aimed one refresh ahead. Aimed at the current one, frames often
                 // miss it and then share the next with their successor.
                 codec.releaseOutputBuffer(decodedFrames.remove(), frameTimeNanos + refreshNanos);

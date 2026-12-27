@@ -3,8 +3,9 @@
 // Sends Luna's encoded frames to NativeVideo.java, and stand-ins to WebView.
 
 /**
- * What the worker tells the page.
- * @typedef {{type: 'loaded' | 'on' | 'off'}
+ * What the worker tells the page. After 'off' WebView plays the stream, after
+ * 'ended' there is none.
+ * @typedef {{type: 'loaded' | 'on' | 'off' | 'ended'}
  *     | {type: 'received', frameCount: number}
  *     | DecoderStats} WorkerMessage
  */
@@ -18,6 +19,7 @@
  * @property {number} longestDecodeMs
  * @property {number} width
  * @property {number} height
+ * @property {number | null} [sentFps]  added in this file, null if unknown
  */
 /** @typedef {{type: 'ready' | 'failed'} | DecoderStats} NativeMessage */
 
@@ -40,8 +42,11 @@ let standInId = 0;
 let lastStandInAt = 0;
 
 let frameInspector = new FrameInspector();
-const frameOrderer = new FrameOrderer(
-    (frame) => nativePort.postMessage(frame.data, [frame.data]), requestKeyFrame);
+let sentRateMeter = new SentRateMeter();
+const frameOrderer = new FrameOrderer((frame) => {
+  sentRateMeter.add(frame);
+  nativePort.postMessage(frame.data, [frame.data]);
+}, requestKeyFrame);
 
 /** @param {WorkerMessage} message */
 function tellPage(message) {
@@ -133,7 +138,7 @@ function onNativeMessage(event) {
       if (!isSendingToNative) tellPage({type: 'off'});
       break;
     case 'stats':
-      tellPage(message);
+      tellPage(Object.assign(message, {sentFps: sentRateMeter.takeFps()}));
       break;
   }
 }
@@ -231,6 +236,7 @@ function startStream(transformer) {
   isReturningToWebView = isLeftToWebView = false;
   receivedFrameCount = 0;
   frameInspector = new FrameInspector();
+  sentRateMeter = new SentRateMeter();
   frameOrderer.reset({isWaitingForKeyFrame: false});
   nativePort.postMessage('start');
 
@@ -239,7 +245,7 @@ function startStream(transformer) {
     activeTransformer = null;
     isNativeDecoderOpen = isSendingToNative = false;
     nativePort.postMessage('stop');
-    tellPage({type: 'off'});
+    tellPage({type: 'ended'});
   }
   transformer.readable.pipeThrough(new TransformStream({
     transform(frame, controller) {

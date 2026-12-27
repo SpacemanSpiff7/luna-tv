@@ -35,6 +35,136 @@
         prototype && methodNames.every((name) => prototype[name]))[0];
   }
 
+  // Luna's 1080p modes allow 24-30 Mbps. Some TV boxes can't take in that many
+  // packets and still show every frame, which stutters. The automatic limit goes
+  // one step down after five such seconds within two minutes, and is remembered
+  // for a week. Without the native player nothing measures this, so then it is
+  // the middle step.
+  const AUTOMATIC_LIMITS = [20000000, 15000000, 10000000];
+  const MIN_SHOWN_SHARE = 0.85;                   // of the expected frames
+  const SLOW_WINDOW_MS = 120000;
+  const MAX_SLOW_SECONDS = 5;
+  const SETTLE_MS = 8000;                         // after the start and each step
+  const MEMORY_KEY = 'lunaTvBitrateLimit';
+  const MEMORY_MS = 7 * 24 * 3600 * 1000;
+
+  // Set by video_path.js, which runs first. The setting can be on in a WebView
+  // that can't hand over its video.
+  const isNativePlayerUsed = Boolean(window.lunaTvVideoState);
+  const frameRate = isNativePlayerUsed ? settings.frameRate : settings.frameRateInWebView;
+  const isLimitAutomatic = settings.isBitrateLimitAutomatic && isNativePlayerUsed;
+  let bitrateLimit = settings.maxBitrate;         // 0 is none
+  if (isLimitAutomatic) {
+    bitrateLimit = readRememberedLimit();
+  } else if (settings.isBitrateLimitAutomatic) {
+    bitrateLimit = AUTOMATIC_LIMITS[1];
+  }
+  /** @type {any} */
+  let serverChannel = null;
+  let lastStatsAt = -Infinity;
+  /** @type {number[]} */
+  let slowTimes = [];
+  let settledAt = 0;
+
+  function readRememberedLimit() {
+    try {
+      const memory = JSON.parse(localStorage.getItem(MEMORY_KEY) || 'null');
+      const isUsable = memory && Date.now() - memory.savedAt < MEMORY_MS
+          && AUTOMATIC_LIMITS.includes(memory.limit);
+      return isUsable ? memory.limit : 0;
+    } catch (error) {
+      return 0;
+    }
+  }
+
+  /** @param {number} limit */
+  function rememberLimit(limit) {
+    try {
+      localStorage.setItem(MEMORY_KEY, JSON.stringify({limit, savedAt: Date.now()}));
+    } catch (error) {
+      console.warn('LunaTV: bitrate limit not remembered', error);
+    }
+  }
+
+  /** @param {LunaModule} lunaStores */
+  function limitBitrate(lunaStores) {
+    const {debugState, clientSettingsState, featureState} = lunaStores.rootStore;
+    // Luna's "limited data" mode is lower still, so leave that choice alone.
+    Object.defineProperty(debugState, 'bitrateOverride', {
+      configurable: true,
+      get: () => bitrateLimit
+          && clientSettingsState.videoQualityOption !== lunaStores.VideoQuality.LIMITED
+          ? {
+            minBitrate: 6000000,
+            startBitrate: bitrateLimit,
+            maxBitrate: bitrateLimit,
+            videoQuality: 'STANDARD'
+          } : null,
+      set: () => {}
+    });
+    // At a lower bitrate Luna's server would otherwise drop the picture to 720p.
+    const lunaFeatures = Object.getPrototypeOf(featureState);
+    Object.defineProperty(featureState, 'shouldDisableDynamicDownsampling', {
+      configurable: true,
+      get: () => Boolean(bitrateLimit)
+          || Reflect.get(lunaFeatures, 'shouldDisableDynamicDownsampling', featureState)
+    });
+  }
+
+  // Luna's channel to its server can send changed limits in the middle of a game.
+  /** @param {LunaModule} channelModule */
+  function rememberServerChannel(channelModule) {
+    const channelClass = findClassWith(channelModule, 'sendDebugDisplayConfigUpdate');
+    const onOpen = channelClass.prototype.onOpen;
+    channelClass.prototype.onOpen = function () {
+      serverChannel = this;
+      return onOpen.call(this);
+    };
+  }
+
+  // Called by video_path.js once a second with the native player's figures.
+  /** @param {DecoderStats} decoderStats */
+  function watchForSlowPicture(decoderStats) {
+    const now = performance.now();
+    const isNewStream = now - lastStatsAt > SETTLE_MS;
+    lastStatsAt = now;
+    if (isNewStream) settledAt = now + SETTLE_MS;
+    const nextLimit = AUTOMATIC_LIMITS.find((limit) => !bitrateLimit || limit < bitrateLimit);
+    // Luna may send fewer frames than requested. That is no reason to go down.
+    const expectedFps = Math.min(frameRate, decoderStats.sentFps || frameRate);
+    if (!nextLimit || now < settledAt
+        || decoderStats.shownFps >= expectedFps * MIN_SHOWN_SHARE) return;
+    slowTimes = slowTimes.filter((time) => now - time < SLOW_WINDOW_MS);
+    slowTimes.push(now);
+    if (slowTimes.length < MAX_SLOW_SECONDS) return;
+    slowTimes = [];
+    settledAt = now + SETTLE_MS;
+    rememberLimit(nextLimit);
+    changeLimit(nextLimit, 'the picture was slow');
+  }
+
+  // Called by video_path.js when WebView's player takes over a stream. This is
+  // not remembered: the native player plays again after the next page load.
+  function limitForWebView() {
+    const middleLimit = AUTOMATIC_LIMITS[1];
+    if (bitrateLimit && bitrateLimit <= middleLimit) return;
+    changeLimit(middleLimit, 'WebView plays the video');
+  }
+
+  /**
+   * @param {number} limit
+   * @param {string} reason
+   */
+  function changeLimit(limit, reason) {
+    bitrateLimit = limit;
+    console.log('LunaTV: ' + reason + ', bitrate limit is now ' + limit);
+    if (serverChannel) serverChannel.sendDebugDisplayConfigUpdate().catch(() => {});
+  }
+  if (isLimitAutomatic) {
+    window.lunaTvOnDecoderStats = watchForSlowPicture;
+    window.lunaTvOnWebViewPlays = limitForWebView;
+  }
+
   // Luna collects full WebRTC statistics every 51 ms on desktop browsers, but
   // every 1000 ms on the smart TVs it knows. Each collection is expensive.
   /** @param {LunaModule} metricsModule */
@@ -137,13 +267,37 @@
     document.addEventListener('visibilitychange', writeAll);
   }
 
+  // Luna tells its server the screen's refresh rate, always 60, and the server
+  // sends that many frames. It accepts 30, 50 and 60. NativeVideo is told the
+  // same rate, so it can space the frames evenly.
+  /** @param {LunaModule} displayModule */
+  function requestFrameRate(displayModule) {
+    findExports(displayModule, (exported) => exported.fps)[0].fps = frameRate;
+    if (window.lunaTvVideo) window.lunaTvVideo.postMessage('frameRate:' + frameRate);
+  }
+
   // Each needs one Luna module, found by a piece of its source text.
   let pendingAdjustments = /** @type {Adjustment[]} */ ([
+    (settings.maxBitrate || settings.isBitrateLimitAutomatic) && {
+      description: 'bitrate limit',
+      sourceText: 'rootStore:()=>',
+      apply: limitBitrate
+    },
+    isLimitAutomatic && {
+      description: 'bitrate change in a game',
+      sourceText: 'sendDebugDisplayConfigUpdate(){',
+      apply: rememberServerChannel
+    },
     settings.maxH264Level && {
       description: 'H.264 level limit',
       sourceText: 'getSupportedCodecConfig(){',
       apply: (/** @type {LunaModule} */ codecModule) =>
           limitH264Level(codecModule, settings.maxH264Level)
+    },
+    {
+      description: frameRate + ' fps request',
+      sourceText: 'avcCodecLevel:',
+      apply: requestFrameRate
     },
     {
       description: 'TV statistics rate',

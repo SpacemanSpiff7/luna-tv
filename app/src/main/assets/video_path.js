@@ -95,6 +95,7 @@
     recentDecodeTimesMs = recentDecodeTimesMs.concat(decoderStats.decodeMs).slice(-5);
     const sortedTimes = recentDecodeTimesMs.slice().sort((a, b) => a - b);
     typicalDecodeMs = sortedTimes[(sortedTimes.length - 1) >> 1];
+    if (window.lunaTvOnDecoderStats) window.lunaTvOnDecoderStats(decoderStats);
   }
 
   /** @param {number} frameCount  since the stream started */
@@ -137,8 +138,10 @@
         break;
       case 'on':
       case 'off':
+      case 'ended':
         isNativeStarting = false;
         setNativeVideoVisible(message.type === 'on');
+        if (message.type === 'off' && window.lunaTvOnWebViewPlays) window.lunaTvOnWebViewPlays();
         break;
       case 'received':
         onFramesReceived(message.frameCount);

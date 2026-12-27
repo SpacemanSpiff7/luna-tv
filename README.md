@@ -77,6 +77,8 @@ Open the settings dialog with the **Menu key** on your TV remote, or by **holdin
 
 - **Display mode** — switch the user-agent between Desktop Chrome (default), Samsung TV (Tizen), LG TV (webOS), and Mobile Chrome. Luna serves a different layout for each; if the default looks oversized or you get an "unsupported browser" warning, try the TV modes. The choice is saved and the page reloads immediately.
 - **Native video player** — on by default. Decodes the game video directly to the screen instead of through WebView. Turn it off if the picture is missing or wrong.
+- **Video limit** — lowers the bitrate of the 1080p video, for boxes or networks that can't keep up. Automatic starts without a limit and goes down to 20, 15 and then 10 Mbps, one step each time the picture is slow for five seconds within two minutes. It does so in the middle of a game too, and remembers the step for a week. Without the native video player nothing measures the picture, so Automatic is then 15 Mbps. You can also pick a fixed limit, or Off.
+- **Frame rate** — Automatic asks Luna for 60 fps on Ethernet. On Wi-Fi it asks for 50 fps and switches the screen to 50 Hz while you play, or for 30 fps if the screen has no 50 Hz mode or the native video player can't be used. You can also pick 60, 50 or 30 yourself. Fewer frames are less work for a slow box, but each one adds a little delay.
 - **Check for updates** — see Updates below.
 
 ## Updates

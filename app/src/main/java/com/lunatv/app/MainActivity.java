@@ -5,6 +5,8 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.net.ConnectivityManager;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
@@ -54,6 +56,8 @@ public class MainActivity extends AppCompatActivity {
     static final String PREFS_NAME = "luna_tv";
     private static final String PREF_UA_MODE = "ua_mode";
     private static final String PREF_NATIVE_VIDEO = "native_video";
+    private static final String PREF_VIDEO_LIMIT = "video_limit";
+    private static final String PREF_FRAME_RATE = "stream_frame_rate";
 
     // Display modes: different sites serve different layouts per user-agent.
     // Desktop Chrome is the default; TV UAs get Luna's living-room layouts,
@@ -123,7 +127,7 @@ public class MainActivity extends AppCompatActivity {
         findViewById(R.id.retry_button).setOnClickListener(v -> {
             errorOverlay.setVisibility(View.GONE);
             webView.setVisibility(View.VISIBLE);
-            webView.reload();
+            reloadWithVideoSettings();            // the network may be another one now
         });
 
         setupImmersiveMode();
@@ -167,7 +171,7 @@ public class MainActivity extends AppCompatActivity {
         webView.setWebViewClient(new LunaWebViewClient());
         webView.setWebChromeClient(new LunaWebChromeClient());
         webView.setBackgroundColor(Color.BLACK);
-        nativeVideo = new NativeVideo(rootLayout, webView);
+        nativeVideo = new NativeVideo(this, rootLayout, webView);
         maxH264Level = NativeVideo.getMaxH264Level();
         applyVideoSettings();
         webView.requestFocus();
@@ -175,6 +179,40 @@ public class MainActivity extends AppCompatActivity {
 
     private boolean isNativeVideoOn() {
         return prefs.getBoolean(PREF_NATIVE_VIDEO, true);
+    }
+
+    private <E extends Enum<E>> E getChoice(String pref, E defaultChoice) {
+        try {
+            return Enum.valueOf(defaultChoice.getDeclaringClass(),
+                    prefs.getString(pref, defaultChoice.name()));
+        } catch (IllegalArgumentException e) {
+            return defaultChoice;                 // saved by another version
+        }
+    }
+
+    private VideoLimit getVideoLimit() {
+        return getChoice(PREF_VIDEO_LIMIT, VideoLimit.AUTOMATIC);
+    }
+
+    private FrameRate getFrameRateChoice() {
+        return getChoice(PREF_FRAME_RATE, FrameRate.AUTOMATIC);
+    }
+
+    // Wi-Fi delivers in bursts, and fewer frames give each more time to arrive.
+    // 50 fps only moves evenly on a 50 Hz screen, and only the native player
+    // switches the screen; 30 fps does so on any 60 Hz one.
+    private int getFrameRate(boolean isNativePlayerUsed) {
+        FrameRate choice = getFrameRateChoice();
+        if (choice != FrameRate.AUTOMATIC) return choice.framesPerSecond;
+        if (isOnEthernet()) return 60;
+        return isNativePlayerUsed && nativeVideo.canScreenMatch(50) ? 50 : 30;
+    }
+
+    private boolean isOnEthernet() {
+        ConnectivityManager connectivity = getSystemService(ConnectivityManager.class);
+        NetworkCapabilities network =
+                connectivity.getNetworkCapabilities(connectivity.getActiveNetwork());
+        return network != null && network.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
     }
 
     // Takes effect on the next page load. The scripts must run before Luna's own,
@@ -201,6 +239,10 @@ public class MainActivity extends AppCompatActivity {
     // The page's side of this is the LunaTvSettings type in page_types.d.ts.
     private JSONObject createPageSettings() throws IOException, JSONException {
         return new JSONObject()
+                .put("maxBitrate", getVideoLimit().bitsPerSecond)
+                .put("isBitrateLimitAutomatic", getVideoLimit() == VideoLimit.AUTOMATIC)
+                .put("frameRate", getFrameRate(true))
+                .put("frameRateInWebView", getFrameRate(false))
                 .put("maxH264Level", maxH264Level)
                 .put("webViewVersion", getWebViewVersion())
                 .put("videoWorkerSource",
@@ -276,6 +318,10 @@ public class MainActivity extends AppCompatActivity {
         items.put("Display mode: " + UA_MODE_NAMES[getUaMode()], this::showDisplayModeDialog);
         items.put("Native video player: " + (isNativeVideoOn() ? "On" : "Off"),
                 this::toggleNativeVideo);
+        items.put("Video limit: " + getVideoLimit(), () -> showChoiceDialog(
+                "Video limit", PREF_VIDEO_LIMIT, VideoLimit.values(), getVideoLimit()));
+        items.put("Frame rate: " + getFrameRateChoice(), () -> showChoiceDialog(
+                "Frame rate", PREF_FRAME_RATE, FrameRate.values(), getFrameRateChoice()));
         items.put("Check for updates", updateChecker::checkNow);
         List<Runnable> actions = new ArrayList<>(items.values());
         activeDialog = new AlertDialog.Builder(this)
@@ -288,8 +334,30 @@ public class MainActivity extends AppCompatActivity {
 
     private void toggleNativeVideo() {
         prefs.edit().putBoolean(PREF_NATIVE_VIDEO, !isNativeVideoOn()).apply();
+        reloadWithVideoSettings();
+    }
+
+    private void reloadWithVideoSettings() {
         applyVideoSettings();
         webView.reload();
+    }
+
+    private <E extends Enum<E>> void showChoiceDialog(
+            String title, String pref, E[] choices, E current) {
+        if (isFinishing() || isDestroyed()) return;
+        String[] labels = new String[choices.length];
+        for (int i = 0; i < choices.length; i++) labels[i] = choices[i].toString();
+        activeDialog = new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setSingleChoiceItems(labels, current.ordinal(), (dialog, which) -> {
+                    dialog.dismiss();
+                    if (which != current.ordinal()) {
+                        prefs.edit().putString(pref, choices[which].name()).apply();
+                        reloadWithVideoSettings();
+                    }
+                })
+                .setOnDismissListener(dialog -> refocusWebView())
+                .show();
     }
 
     private void showDisplayModeDialog() {

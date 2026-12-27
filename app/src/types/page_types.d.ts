@@ -3,6 +3,12 @@
 
 /** Made by MainActivity.createPageSettings(). */
 interface LunaTvSettings {
+  /** In bits per second, 0 is none. */
+  maxBitrate: number;
+  isBitrateLimitAutomatic: boolean;
+  frameRate: number;
+  /** For when WebView can't hand over its video to the native player. */
+  frameRateInWebView: number;
   /** Times 10, or 0 if unknown. */
   maxH264Level: number;
   /** The major version, or 0 if unknown. */
@@ -16,6 +22,10 @@ interface Window {
   lunaTvSettingsStarted?: boolean;
   /** Added by NativeVideo.java while the native player is switched on. */
   lunaTvVideo?: {postMessage(message: string, ports?: MessagePort[]): void};
+  /** Set by luna_settings.js for the automatic bitrate limit. */
+  lunaTvOnDecoderStats?: (decoderStats: DecoderStats) => void;
+  /** Likewise, for when WebView's player takes over a stream. */
+  lunaTvOnWebViewPlays?: () => void;
   /** Set by video_path.js, only if this WebView can hand over its video. */
   lunaTvVideoState?: {isNative: boolean, decoderStats: DecoderStats | null};
 }

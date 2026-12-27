@@ -72,6 +72,7 @@ function startWorker({standInFrameClass} = {}) {
         await settle();
       }
     },
+    end: () => input.close(),
     pageMessageTypes: () => result.toPage.map((message) => message.type)
   });
 }
@@ -160,6 +161,16 @@ test('WebView plays on after an error in the worker', async () => {
   assert.strictEqual(worker.toWebView.at(-1), lastFrame);
 });
 
+test('tells the page that a stream ended, not that WebView plays it', async () => {
+  const worker = startWorker();
+  worker.say({type: 'ready'});
+  await worker.send(createFrame(0, {isKeyFrame: true}), createFrame(1));
+  worker.end();
+  await settle();
+  assert.strictEqual(worker.pageMessageTypes().at(-1), 'ended');
+  assert.deepStrictEqual(worker.commands, ['start', 'fresh', 'stop']);
+});
+
 test('leaves other codecs to WebView', async () => {
   const worker = startWorker();
   worker.say({type: 'ready'});
@@ -169,4 +180,34 @@ test('leaves other codecs to WebView', async () => {
   assert.deepStrictEqual(worker.toApp, []);
   assert.strictEqual(worker.toWebView[0], frame);
   assert.deepStrictEqual(worker.commands, ['start', 'fresh', 'stop']);
+});
+
+test('tells how many frames a second the server makes', async () => {
+  const worker = startWorker();
+  worker.say({type: 'ready'});
+  const send = async (from, to, ticks) => {
+    for (const n of range(from, to)) {
+      const frame = createFrame(n, {isKeyFrame: n === 0});
+      frame.timestamp = (4294960000 + n * ticks) >>> 0;      // passes 2^32
+      await worker.send(frame);
+    }
+    worker.say({type: 'stats', shownFps: 20});
+    return worker.toPage.at(-1).sentFps;
+  };
+  assert.strictEqual(Math.round(await send(0, 60, 1500)), 60);
+  assert.strictEqual(await send(60, 60, 1500), null);
+});
+
+test('is not misled by lost frames', async () => {
+  const worker = startWorker();
+  worker.say({type: 'ready'});
+  const numbers = [0, 1, 2, 3, 40, 41, 42];
+  for (const n of numbers) {
+    const frame = createFrame(n, {isKeyFrame: n === 0 || n === 40});
+    delete frame.timestamp;                   // then the metadata has it
+    frame.getMetadata = () => ({mimeType: 'video/H264', rtpTimestamp: n * 3000});
+    await worker.send(frame);
+  }
+  worker.say({type: 'stats', shownFps: 20});
+  assert.strictEqual(Math.round(worker.toPage.at(-1).sentFps), 30);
 });

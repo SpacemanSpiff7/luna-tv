@@ -39,7 +39,10 @@ function openPage(settings, modules, extras = {}) {
   return Object.assign(page, {window});
 }
 
-const SETTINGS = {maxH264Level: 51, webViewVersion: 159, videoWorkerSource: ''};
+const SETTINGS = {
+  maxBitrate: 0, isBitrateLimitAutomatic: false, frameRate: 60, frameRateInWebView: 30,
+  maxH264Level: 51, webViewVersion: 159, videoWorkerSource: ''
+};
 
 test('does nothing on pages without settings', () => {
   assert.deepStrictEqual(openPage(undefined, []).logs, []);
@@ -83,4 +86,93 @@ test('closes the metric store even if its records can not be saved', async () =>
   await store.close();
   assert.ok(isClosed);
   assert.match(logs.at(-1), /metrics not saved/);
+});
+
+// ── Frame rate and bitrate limit ──
+const AUTOMATIC = {...SETTINGS, isBitrateLimitAutomatic: true};
+const NATIVE_PLAYER = {lunaTvVideoState: {}, lunaTvVideo: {postMessage() {}}};
+
+function openStreamPage(settings, extras) {
+  const debugState = {};
+  const display = {fps: 60};
+  const page = openPage(settings, [
+    ['rootStore:()=>', {
+      rootStore: {debugState, clientSettingsState: {}, featureState: Object.create({})},
+      VideoQuality: {LIMITED: 'LIMITED'}
+    }],
+    ['avcCodecLevel:', {a: null, b: display}]
+  ], extras);
+  return Object.assign(page, {
+    display,
+    limit: () => debugState.bitrateOverride && debugState.bitrateOverride.maxBitrate,
+    play(seconds, stats) {
+      for (let i = 0; i < seconds; i++) {
+        page.time += 1000;
+        page.window.lunaTvOnDecoderStats(stats);
+      }
+    }
+  });
+}
+
+test('starts without a limit and goes down when the picture is slow', () => {
+  const page = openStreamPage(AUTOMATIC, {window: NATIVE_PLAYER});
+  assert.strictEqual(page.limit(), null);
+  page.play(60, {shownFps: 59, sentFps: 60});
+  assert.strictEqual(page.limit(), null);
+  page.play(5, {shownFps: 30, sentFps: 60});
+  assert.strictEqual(page.limit(), 20000000);
+});
+
+test('does not go down when the server makes fewer frames', () => {
+  const page = openStreamPage(AUTOMATIC, {window: NATIVE_PLAYER});
+  page.play(120, {shownFps: 30, sentFps: 30});
+  assert.strictEqual(page.limit(), null);
+  page.play(10, {shownFps: 20, sentFps: 30});
+  assert.strictEqual(page.limit(), 20000000);
+});
+
+test('goes down by the requested rate if the sent rate is unknown', () => {
+  const page = openStreamPage(AUTOMATIC, {window: NATIVE_PLAYER});
+  page.play(20, {shownFps: 30, sentFps: null});
+  assert.strictEqual(page.limit(), 20000000);
+});
+
+test('goes down even if the limit can not be remembered', () => {
+  const page = openStreamPage(AUTOMATIC, {
+    window: NATIVE_PLAYER,
+    localStorage: {getItem: () => null, setItem() { throw new Error('full'); }}
+  });
+  page.play(20, {shownFps: 30, sentFps: 60});
+  assert.strictEqual(page.limit(), 20000000);
+});
+
+test('uses the middle limit and WebView frame rate without the native player', () => {
+  const page = openStreamPage(AUTOMATIC, {window: {lunaTvVideo: NATIVE_PLAYER.lunaTvVideo}});
+  assert.strictEqual(page.limit(), 15000000);
+  assert.strictEqual(page.display.fps, 30);
+});
+
+test('uses the middle limit when WebView takes over a stream', () => {
+  const page = openStreamPage(AUTOMATIC, {window: NATIVE_PLAYER});
+  page.window.lunaTvOnWebViewPlays();
+  assert.strictEqual(page.limit(), 15000000);
+});
+
+test('stays at a lower limit when WebView takes over a stream', () => {
+  const page = openStreamPage(AUTOMATIC, {
+    window: NATIVE_PLAYER,
+    localStorage: {
+      getItem: () => JSON.stringify({limit: 10000000, savedAt: Date.now()}), setItem() {}
+    }
+  });
+  page.window.lunaTvOnWebViewPlays();
+  assert.strictEqual(page.limit(), 10000000);
+});
+
+test('keeps a limit that was picked by hand', () => {
+  const page = openStreamPage({...SETTINGS, maxBitrate: 10000000}, {window: NATIVE_PLAYER});
+  assert.strictEqual(page.limit(), 10000000);
+  assert.strictEqual(page.display.fps, 60);
+  assert.strictEqual(page.window.lunaTvOnDecoderStats, undefined);
+  assert.strictEqual(page.window.lunaTvOnWebViewPlays, undefined);
 });
