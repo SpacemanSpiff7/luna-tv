@@ -2,8 +2,14 @@ package com.lunatv.app;
 
 import android.annotation.SuppressLint;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.net.ConnectivityManager;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.Bundle;
+import android.util.Log;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
@@ -24,17 +30,34 @@ import android.widget.LinearLayout;
 
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.webkit.ScriptHandler;
 import androidx.webkit.WebSettingsCompat;
+import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 public class MainActivity extends AppCompatActivity {
 
+    private static final String TAG = "LunaTV";
     private static final String LUNA_URL = "https://luna.amazon.com";
 
     static final String PREFS_NAME = "luna_tv";
     private static final String PREF_UA_MODE = "ua_mode";
+    private static final String PREF_NATIVE_VIDEO = "native_video";
+    private static final String PREF_VIDEO_LIMIT = "video_limit";
+    private static final String PREF_FRAME_RATE = "stream_frame_rate";
 
     // Display modes: different sites serve different layouts per user-agent.
     // Desktop Chrome is the default; TV UAs get Luna's living-room layouts,
@@ -76,6 +99,9 @@ public class MainActivity extends AppCompatActivity {
                     + "Element.prototype.webkitRequestFullscreen=function(){};";
 
     private WebView webView;
+    private NativeVideo nativeVideo;
+    private int maxH264Level;
+    private final List<ScriptHandler> pageScripts = new ArrayList<>();
     private FrameLayout rootLayout;
     private LinearLayout errorOverlay;
     private View customView;
@@ -101,7 +127,7 @@ public class MainActivity extends AppCompatActivity {
         findViewById(R.id.retry_button).setOnClickListener(v -> {
             errorOverlay.setVisibility(View.GONE);
             webView.setVisibility(View.VISIBLE);
-            webView.reload();
+            reloadWithVideoSettings();            // the network may be another one now
         });
 
         setupImmersiveMode();
@@ -118,6 +144,7 @@ public class MainActivity extends AppCompatActivity {
 
     @SuppressLint("SetJavaScriptEnabled")
     private void setupWebView() {
+        if (BuildConfig.WEB_INSPECT) WebView.setWebContentsDebuggingEnabled(true);
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -143,7 +170,111 @@ public class MainActivity extends AppCompatActivity {
         webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
         webView.setWebViewClient(new LunaWebViewClient());
         webView.setWebChromeClient(new LunaWebChromeClient());
+        webView.setBackgroundColor(Color.BLACK);
+        nativeVideo = new NativeVideo(this, rootLayout, webView);
+        maxH264Level = NativeVideo.getMaxH264Level();
+        applyVideoSettings();
         webView.requestFocus();
+    }
+
+    private boolean isNativeVideoOn() {
+        return prefs.getBoolean(PREF_NATIVE_VIDEO, true);
+    }
+
+    private <E extends Enum<E>> E getChoice(String pref, E defaultChoice) {
+        try {
+            return Enum.valueOf(defaultChoice.getDeclaringClass(),
+                    prefs.getString(pref, defaultChoice.name()));
+        } catch (IllegalArgumentException e) {
+            return defaultChoice;                 // saved by another version
+        }
+    }
+
+    private VideoLimit getVideoLimit() {
+        return getChoice(PREF_VIDEO_LIMIT, VideoLimit.AUTOMATIC);
+    }
+
+    private FrameRate getFrameRateChoice() {
+        return getChoice(PREF_FRAME_RATE, FrameRate.AUTOMATIC);
+    }
+
+    // Wi-Fi delivers in bursts, and fewer frames give each more time to arrive.
+    // 50 fps only moves evenly on a 50 Hz screen, and only the native player
+    // switches the screen; 30 fps does so on any 60 Hz one.
+    private int getFrameRate(boolean isNativePlayerUsed) {
+        FrameRate choice = getFrameRateChoice();
+        if (choice != FrameRate.AUTOMATIC) return choice.framesPerSecond;
+        if (isOnEthernet()) return 60;
+        return isNativePlayerUsed && nativeVideo.canScreenMatch(50) ? 50 : 30;
+    }
+
+    private boolean isOnEthernet() {
+        ConnectivityManager connectivity = getSystemService(ConnectivityManager.class);
+        NetworkCapabilities network =
+                connectivity.getNetworkCapabilities(connectivity.getActiveNetwork());
+        return network != null && network.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
+    }
+
+    // Takes effect on the next page load. The scripts must run before Luna's own,
+    // hence document-start scripts rather than onPageFinished.
+    private void applyVideoSettings() {
+        nativeVideo.setEnabled(isNativeVideoOn());
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return;
+        for (ScriptHandler script : pageScripts) script.remove();
+        pageScripts.clear();
+        try {
+            // WebView can't limit a script to luna.amazon.*, so this does. The other
+            // scripts do nothing without their settings.
+            addPageScript("if (new RegExp("
+                    + JSONObject.quote("^(" + NativeVideo.LUNA_HOST.pattern() + ")$")
+                    + ").test(location.hostname)) window.lunaTvSettings = "
+                    + createPageSettings() + ";");
+            addPageScript(readAsset("video_path.js"));
+            addPageScript(readAsset("luna_settings.js"));
+        } catch (IOException | JSONException e) {
+            Log.w(TAG, "Can't load page scripts", e);
+        }
+    }
+
+    // The page's side of this is the LunaTvSettings type in page_types.d.ts.
+    private JSONObject createPageSettings() throws IOException, JSONException {
+        return new JSONObject()
+                .put("maxBitrate", getVideoLimit().bitsPerSecond)
+                .put("isBitrateLimitAutomatic", getVideoLimit() == VideoLimit.AUTOMATIC)
+                .put("frameRate", getFrameRate(true))
+                .put("frameRateInWebView", getFrameRate(false))
+                .put("maxH264Level", maxH264Level)
+                .put("webViewVersion", getWebViewVersion())
+                .put("videoWorkerSource",
+                        readAsset("h264_frames.js") + readAsset("video_worker.js"));
+    }
+
+    /** The major version, or 0. The user agent can't tell: display modes fake it. */
+    private int getWebViewVersion() {
+        PackageInfo webViewPackage = WebViewCompat.getCurrentWebViewPackage(this);
+        if (webViewPackage == null || webViewPackage.versionName == null) return 0;
+        try {
+            return Integer.parseInt(webViewPackage.versionName.split("\\.")[0]);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    private void addPageScript(String javaScript) {
+        pageScripts.add(WebViewCompat.addDocumentStartJavaScript(
+                webView, javaScript, Collections.singleton("*")));
+    }
+
+    private String readAsset(String assetName) throws IOException {
+        try (InputStream assetStream = getAssets().open(assetName)) {
+            ByteArrayOutputStream content = new ByteArrayOutputStream();
+            byte[] buffer = new byte[4096];
+            int readCount;
+            while ((readCount = assetStream.read(buffer)) != -1) {
+                content.write(buffer, 0, readCount);
+            }
+            return new String(content.toByteArray(), StandardCharsets.UTF_8);
+        }
     }
 
     private int getUaMode() {
@@ -183,17 +314,46 @@ public class MainActivity extends AppCompatActivity {
 
     private void showSettingsDialog() {
         if (isFinishing() || isDestroyed()) return;
-        String[] items = {
-                "Display mode: " + UA_MODE_NAMES[getUaMode()],
-                "Check for updates",
-        };
+        Map<String, Runnable> items = new LinkedHashMap<>();
+        items.put("Display mode: " + UA_MODE_NAMES[getUaMode()], this::showDisplayModeDialog);
+        items.put("Native video player: " + (isNativeVideoOn() ? "On" : "Off"),
+                this::toggleNativeVideo);
+        items.put("Video limit: " + getVideoLimit(), () -> showChoiceDialog(
+                "Video limit", PREF_VIDEO_LIMIT, VideoLimit.values(), getVideoLimit()));
+        items.put("Frame rate: " + getFrameRateChoice(), () -> showChoiceDialog(
+                "Frame rate", PREF_FRAME_RATE, FrameRate.values(), getFrameRateChoice()));
+        items.put("Check for updates", updateChecker::checkNow);
+        List<Runnable> actions = new ArrayList<>(items.values());
         activeDialog = new AlertDialog.Builder(this)
                 .setTitle("Luna TV " + BuildConfig.VERSION_NAME)
-                .setItems(items, (dialog, which) -> {
-                    if (which == 0) {
-                        showDisplayModeDialog();
-                    } else {
-                        updateChecker.checkNow();
+                .setItems(items.keySet().toArray(new String[0]),
+                        (dialog, which) -> actions.get(which).run())
+                .setOnDismissListener(dialog -> refocusWebView())
+                .show();
+    }
+
+    private void toggleNativeVideo() {
+        prefs.edit().putBoolean(PREF_NATIVE_VIDEO, !isNativeVideoOn()).apply();
+        reloadWithVideoSettings();
+    }
+
+    private void reloadWithVideoSettings() {
+        applyVideoSettings();
+        webView.reload();
+    }
+
+    private <E extends Enum<E>> void showChoiceDialog(
+            String title, String pref, E[] choices, E current) {
+        if (isFinishing() || isDestroyed()) return;
+        String[] labels = new String[choices.length];
+        for (int i = 0; i < choices.length; i++) labels[i] = choices[i].toString();
+        activeDialog = new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setSingleChoiceItems(labels, current.ordinal(), (dialog, which) -> {
+                    dialog.dismiss();
+                    if (which != current.ordinal()) {
+                        prefs.edit().putString(pref, choices[which].name()).apply();
+                        reloadWithVideoSettings();
                     }
                 })
                 .setOnDismissListener(dialog -> refocusWebView())
@@ -335,6 +495,7 @@ public class MainActivity extends AppCompatActivity {
         if (activeDialog != null && activeDialog.isShowing()) {
             activeDialog.dismiss();
         }
+        nativeVideo.destroy();
         webView.destroy();
         super.onDestroy();
     }
@@ -346,6 +507,11 @@ public class MainActivity extends AppCompatActivity {
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             return false;
+        }
+
+        @Override
+        public void onPageStarted(WebView view, String url, Bitmap favicon) {
+            nativeVideo.stop();
         }
 
         @Override
@@ -378,6 +544,16 @@ public class MainActivity extends AppCompatActivity {
     // ── WebChromeClient ────────────────────────────────────────────────
 
     private class LunaWebChromeClient extends WebChromeClient {
+
+        // Without this, WebView stretches its built-in grey play icon over any
+        // <video> that has no poster until the first frame arrives.
+        private final Bitmap emptyPoster =
+                Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+
+        @Override
+        public Bitmap getDefaultVideoPoster() {
+            return emptyPoster;
+        }
 
         @Override
         public void onPermissionRequest(PermissionRequest request) {

@@ -29,10 +29,10 @@ Tested on a Sony Bravia running Android TV 9.
 ```bash
 git clone https://github.com/SpacemanSpiff7/luna-tv.git
 cd luna-tv
-./gradlew assembleDebug
+./gradlew assembleRelease
 ```
 
-Requires JDK 17 and Android SDK platform 34. The APK is at `app/build/outputs/apk/debug/luna-tv-1.0.X.apk`.
+Requires JDK 17 and Android SDK platform 34. The APK is at `app/build/outputs/apk/release/luna-tv-1.0.X.apk`. It is signed with your debug key. Add `-PwebInspect=true` to allow `chrome://inspect`.
 
 ### Release signing
 
@@ -67,6 +67,7 @@ The app loads luna.amazon.com in a fullscreen WebView with:
 - Widevine DRM support (Luna streams are DRM-protected)
 - HTML5 fullscreen video handling (required for game display)
 - W3C Gamepad API (Xbox controller works natively over HTTPS in WebView)
+- A native player for the game video, so slow TV boxes can keep up with 1080p60 (falls back to WebView's own player if it can't run)
 
 The **Back button** (or Xbox B button) exits fullscreen first, then navigates back through Luna's pages, then exits the app. You won't accidentally close the app mid-game.
 
@@ -75,6 +76,9 @@ The **Back button** (or Xbox B button) exits fullscreen first, then navigates ba
 Open the settings dialog with the **Menu key** on your TV remote, or by **holding Back / Xbox B** for about a second (outside of fullscreen video). From there you can:
 
 - **Display mode** — switch the user-agent between Desktop Chrome (default), Samsung TV (Tizen), LG TV (webOS), and Mobile Chrome. Luna serves a different layout for each; if the default looks oversized or you get an "unsupported browser" warning, try the TV modes. The choice is saved and the page reloads immediately.
+- **Native video player** — on by default. Decodes the game video directly to the screen instead of through WebView. Turn it off if the picture is missing or wrong.
+- **Video limit** — lowers the bitrate of the 1080p video, for boxes or networks that can't keep up. Automatic starts without a limit and goes down to 20, 15 and then 10 Mbps, one step each time the picture is slow for five seconds within two minutes. It does so in the middle of a game too, and remembers the step for a week. Without the native video player nothing measures the picture, so Automatic is then 15 Mbps. You can also pick a fixed limit, or Off.
+- **Frame rate** — Automatic asks Luna for 60 fps on Ethernet. On Wi-Fi it asks for 50 fps and switches the screen to 50 Hz while you play, or for 30 fps if the screen has no 50 Hz mode or the native video player can't be used. You can also pick 60, 50 or 30 yourself. Fewer frames are less work for a slow box, but each one adds a little delay.
 - **Check for updates** — see Updates below.
 
 ## Updates

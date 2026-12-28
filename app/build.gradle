@@ -13,6 +13,8 @@ android {
         versionCode project.hasProperty('buildNumber') ? project.buildNumber.toInteger() : 1
         versionName project.hasProperty('buildNumber') ? "1.0.${project.buildNumber}" : "1.0.0"
 
+        // -PwebInspect=true allows chrome://inspect on a release build, for tests
+        buildConfigField "boolean", "WEB_INSPECT", "${project.findProperty('webInspect') ?: false}"
         // Exposed to UpdateChecker for comparison against release tags (v1.0.N)
         buildConfigField "int", "BUILD_NUMBER",
                 "${project.hasProperty('buildNumber') ? project.buildNumber.toInteger() : 0}"
@@ -25,6 +27,10 @@ android {
     buildTypes {
         release {
             minifyEnabled false
+            // Same key as the debug builds, so updates install over them.
+            // Debuggable apps run WebView's Java code unoptimised, which costs
+            // frames on slow TV boxes, so ship this build type.
+            signingConfig signingConfigs.debug
         }
     }
 
@@ -44,4 +50,7 @@ dependencies {
     implementation 'androidx.appcompat:appcompat:1.6.1'
     implementation 'androidx.webkit:webkit:1.8.0'
     implementation 'androidx.leanback:leanback:1.0.0'
+
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
 }
