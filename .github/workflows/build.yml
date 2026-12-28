@@ -38,14 +38,20 @@ jobs:
             echo "::warning::DEBUG_KEYSTORE_B64 secret not set — APK will be signed with a throwaway key and in-app updates will fail. See README 'Release signing'."
           fi
 
-      - name: Build debug APK
-        run: chmod +x gradlew && ./gradlew assembleDebug -PbuildNumber=${{ github.run_number }}
+      - name: Run tests
+        run: |
+          chmod +x gradlew
+          ./gradlew testReleaseUnitTest
+          node --test app/src/test/js/*.test.js
+
+      - name: Build APK
+        run: ./gradlew assembleRelease -PbuildNumber=${{ github.run_number }}
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: luna-tv-debug
-          path: app/build/outputs/apk/debug/*.apk
+          name: luna-tv
+          path: app/build/outputs/apk/release/*.apk
 
       - name: Create Release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -53,5 +59,5 @@ jobs:
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: Luna TV v1.0.${{ github.run_number }}
-          files: app/build/outputs/apk/debug/*.apk
+          files: app/build/outputs/apk/release/*.apk
           generate_release_notes: true
